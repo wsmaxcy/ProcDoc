@@ -71,6 +71,7 @@ local function ProcDoc_EnsureDB()
     ProcDocDB.cdmSetup            = ProcDocDB.cdmSetup or {}              -- ["Name-Realm"] = what the Cooldown Manager setup did (CDM.Record)
     ProcDocDB.cdmKeys             = ProcDocDB.cdmKeys or {}               -- [class][cooldownID] = the key its settings are under (CDM.KeyFor)
     ProcDocDB.signalOK            = ProcDocDB.signalOK or {}              -- [class][procKey] = true once its `castSignal` was seen to follow its stacks
+    ProcDocDB.rowSight            = ProcDocDB.rowSight or {}              -- [class][procKey] = can its Cooldown Manager row see its buff (Mirror.NoteSight)
 end
 
 local function ProcDoc_LoadGlobalsFromDB()
@@ -1166,7 +1167,19 @@ end
 -- (Flurry, Decimation), so its icon can't be trusted to light with the buff.
 -- When the game can draw the proc itself, that is used and the icon ignored.
 function Mirror.Prefers(proc)
-    return (proc.cdmBlind and Mirror.Covers ~= nil and Mirror.Covers(proc)) and true or false
+    return ((proc.cdmBlind or Mirror.RowBlind(proc)) and Mirror.Covers ~= nil and Mirror.Covers(proc)) and true or false
+end
+-- The same, found out rather than marked: the buff ProcDoc reads out of combat has
+-- never been one its row lists (a player's Improved Stormstrike: the row is the
+-- talent 1223031, the buff it gives is 1238931, so the icon never lit in a fight
+-- and nothing showed until the fight ended). Blizzard's icon lights only for a
+-- buff whose number is its row's spell, one of its overrides or linked spells
+-- (what CDM.SpellIDs reads). Read once with a number the row lists, it can see
+-- it, for good. Checked against the built-ins: exactly Flurry and Decimation (the
+-- two marked by hand) have rows that can't see their buff.
+function Mirror.RowBlind(proc)
+    local all = ProcDocDB and ProcDocDB.rowSight and ProcDocDB.rowSight[playerClass]
+    return (all and all[proc.key] == false) and true or false
 end
 
 function Pips.Enabled(proc)
@@ -1770,7 +1783,7 @@ end
 -- Re-evaluates enabled state for every alert (after toggles in the options)
 local function ReevaluateAll()
     Mirror.dirty = true
-    if Remind.InCombat() and Mirror.Combat then Mirror.Combat(true) end   -- (one just switched off goes now)
+    if (Remind.InCombat() or Mirror.hiddenOn) and Mirror.Combat then Mirror.Combat(true) end   -- (one just switched off goes now)
     for _, a in pairs(alerts) do
         a.live = Remind.WantLive(a)
         RefreshAlert(a)
@@ -1972,7 +1985,8 @@ local function OnUpdateHandler(self, elapsed)
     local maxA = math.max(G.maxAlpha or 1, minA)
     local minS = G.minScale or 0.9
     local maxS = math.max(G.maxScale or 1, minS)
-    local rate = (G.pulseSpeed or 0.4) * PULSE_RATE
+    local speed = G.pulseSpeed or 0.4
+    local rate = (speed >= 0.05) and speed * PULSE_RATE or 0           -- (0: no pulse)
     local threshold = G.timerLowThreshold or 3
     local lowR, lowG, lowB = ColorRGB(G.timerLowColor or "red")
     local popOn   = G.popEnabled ~= false
@@ -1990,7 +2004,8 @@ local function OnUpdateHandler(self, elapsed)
         elseif a.shown then
             local s = PS(a.proc.key)
             a.phase = a.phase + elapsed * rate
-            local frac  = (1 - math.cos(a.phase)) * 0.5
+            -- (pulse speed 0: no pulse, the alert held at its brightest and largest)
+            local frac  = (rate > 0) and (1 - math.cos(a.phase)) * 0.5 or 1
             local alpha = (minA + (maxA - minA) * frac) * (s.alpha or 1)
             local pulse = minS + (maxS - minS) * frac
 
@@ -2285,6 +2300,11 @@ local function RegisterProc(proc, isAction)
         proc.maxSeen = seen and seen[proc.key] or proc.maxSeen
         local durs = ProcDocDB.durations and ProcDocDB.durations[playerClass]
         proc.lastDuration = proc.lastDuration or (durs and durs[proc.key]) or proc.baseDuration
+        -- (a `fixedTime` one is never shorter than its length in the data: one kept
+        -- before 4.22.1 can be what was left at a recast, see MakeAuraInfo)
+        if proc.fixedTime and proc.baseDuration and (proc.lastDuration or 0) < proc.baseDuration then
+            proc.lastDuration = proc.baseDuration
+        end
         for id in pairs(proc.learnedIDs or {}) do
             if not buffBySpellID[id] then buffBySpellID[id] = proc end
             local n = not proc.auto and GetSpellNameCompat(id)
@@ -2579,6 +2599,13 @@ local function MakeAuraInfo(proc, count, duration, expirationTime, instanceID, n
         end
     end
     if Readable(duration) and Readable(expirationTime) and duration > 0 and expirationTime > now then
+        -- A `fixedTime` buff ends a set time after it first appeared (Arcane Blast:
+        -- 18 sec), and once a cast has added a stack the game gives the time that
+        -- was left at that cast as its length (players saw 15.4 sec, and 7). Kept,
+        -- that ran its countdown out early, or at once: its length is the longest seen
+        if proc.fixedTime and proc.lastDuration and duration < proc.lastDuration then
+            duration = proc.lastDuration
+        end
         info.exp, info.dur = expirationTime, duration
         -- kept for good: in combat the game hides it, and the countdown of a
         -- proc seen only through the Cooldown Manager starts from this
@@ -2746,6 +2773,7 @@ CheckProcs = function()
                     if Readable(icon) then proc.seenIcon = icon end
                 end
                 LearnProcID(proc, spellId)
+                if Mirror.NoteSight then Mirror.NoteSight(proc, spellId) end
             end
         end
     end
@@ -3712,8 +3740,9 @@ actionFrame:SetScript("OnEvent", GuardedHandler(function(self, event, arg1, arg2
         CheckProcs()
         -- buffs are readable again: ProcDoc's own alerts take over from the game's copies. Only now, after
         -- the re-read: before it, an alert whose buff was used up mid-fight came back for a moment on what
-        -- ProcDoc last believed, and shrank away again (players saw procs "for a split second after the buff is gone")
-        Mirror.Combat(false)
+        -- ProcDoc last believed, and shrank away again (players saw procs "for a split second after the buff is gone").
+        -- Unless the game still hides them (a battleground, the whole match): then its copies stay on (Mirror.Tick)
+        Mirror.Combat(AurasRestricted())
         CheckAllActionProcs()
         -- (after the re-check, so an "Only out of combat" alert comes back only if its buff is really still there,
         -- not for a moment because of what ProcDoc last believed in the fight)
@@ -3868,6 +3897,34 @@ function CDM.ProcFor(cooldownID, f)
     end
     if #ids > 0 then CDM.byID[cooldownID] = proc or false end
     return proc
+end
+
+-- A buff proc read out of combat (CheckProcs): can the Cooldown Manager icons
+-- ProcDoc goes by for it (the ones Predict.IsWatched finds) see that buff? One
+-- that lists the number read can; none that do, they can't (Mirror.RowBlind).
+-- No icon for it: nothing to say.
+function Mirror.NoteSight(proc, id)
+    if proc.group or proc.cdmBlind or not Readable(id) or type(id) ~= "number" then return end
+    local all = ProcDocDB.rowSight[playerClass] or {}
+    ProcDocDB.rowSight[playerClass] = all
+    if all[proc.key] == true then return end
+    local icons, sees = false, false
+    for _, f in ipairs(CDM.Items()) do
+        local cid = CDM.CooldownID(f)
+        if cid and CDM.ProcFor(cid, f) == proc then
+            icons = true
+            for _, v in ipairs((CDM.SpellIDs(cid, f))) do
+                if v == id then sees = true end
+            end
+        end
+    end
+    if not icons or all[proc.key] == sees then return end
+    all[proc.key] = sees
+    if sees then
+        Trace("%s: its Cooldown Manager icon can see its buff", proc.key)
+    else
+        Trace("%s: its Cooldown Manager icon can't see its buff (%d isn't in its row): the game draws it in a fight", proc.key, id)
+    end
 end
 
 -- true / false, or nil when the icon gives nothing readable; plus how.
@@ -5410,7 +5467,13 @@ function Mirror.AnimSig()
     local maxA = math.max(G.maxAlpha or 1, minA)
     local minS = G.minScale or 0.9
     local maxS = math.max(G.maxScale or 1, minS)
-    if maxA - minA <= 0.01 and maxS - minS <= 0.005 then return "" end
+    if (G.pulseSpeed or 0.4) < 0.05 or (maxA - minA <= 0.01 and maxS - minS <= 0.005) then
+        -- no pulse (its speed "Off", or nothing between the two): held at the brightest
+        -- and largest, as ProcDoc's own alert is. The copy is drawn at full opacity and
+        -- size, so for those nothing is handed to the game.
+        if maxA >= 0.995 and math.abs(maxS - 1) <= 0.005 then return "" end
+        return string.format("held:%.2f:%.3f", maxA, maxS)
+    end
     local half = math.pi / math.max(0.2, (G.pulseSpeed or 0.4) * PULSE_RATE)
     return string.format("%.2f:%.2f:%.3f:%.3f:%.3f", minA, maxA, minS, maxS, half)
 end
@@ -5442,6 +5505,7 @@ function Mirror.Animate(layer, it)
     local maxA = math.max(G.maxAlpha or 1, minA)
     local minS = G.minScale or 0.9
     local maxS = math.max(G.maxScale or 1, minS)
+    if sig:sub(1, 5) == "held:" then minA, minS = maxA, maxS end      -- (no pulse: held there, Mirror.AnimSig)
     local half = math.pi / math.max(0.2, (G.pulseSpeed or 0.4) * PULSE_RATE)
     local g = it.beat:CreateAnimationGroup()
     local built = pcall(function()
@@ -5591,8 +5655,10 @@ function Mirror.Build(set, ids, idSig)
 end
 
 -- Brings every copy up to date (out of combat only): the procs that changed,
--- or all of them
+-- or all of them. Not while the game hides your buffs (a battleground does out
+-- of combat too): it refuses then, and a refused copy would be lost. Later.
 function Mirror.Sync()
+    if AurasRestricted() then return end
     local all = Mirror.dirty
     Mirror.dirty = false
     for _, proc in ipairs(buffProcs) do
@@ -5647,13 +5713,16 @@ function Mirror.Switch(set, on)
     return took
 end
 
--- A fight starts or ends
-function Mirror.Combat(inCombat)
+-- A fight starts or ends, or the game hides your buffs out of combat too (a
+-- battleground: Mirror.Tick). `hidden`: it hides them now. "Only in combat"
+-- ones are drawn in a fight only.
+function Mirror.Combat(hidden)
     if not Mirror.box then return end
+    local fight = Remind.InCombat()
     for key, set in pairs(Mirror.sets) do
         -- (one with a Cooldown Manager icon is ProcDoc's own in combat, sound and all,
         -- unless only the game can tell its stacks: Mirror.OnlyGameKnows)
-        local on = (inCombat and set.ready and Mirror.Wants(set.proc)
+        local on = (hidden and set.ready and Mirror.Wants(set.proc) and (fight or not PS(set.proc.key).combatOnly)
             and (Mirror.OnlyGameKnows(set.proc) or not (Predict.IsWatched and Predict.IsWatched(set.proc)))) and true or false
         local took = Mirror.Switch(set, on)
         local was = set.on
@@ -5664,18 +5733,46 @@ function Mirror.Combat(inCombat)
                 if set.on and a.shown and not a.test and not unlockMode then HideAlertNow(a) end   -- the game's copy takes over at once
                 RefreshAlert(a)
             end
-            if set.on then Trace("mirror: %s drawn by the game this fight", key) end
+            if set.on then Trace("mirror: %s drawn by the game %s", key, fight and "this fight" or "while your buffs are hidden") end
         end
     end
 end
 
 -- Out of combat: copies follow what changed, and a slot the game wouldn't
--- switch off yet is asked again
+-- switch off yet is asked again. But a battleground hides your buffs for the
+-- whole match, between its fights too (the game's "PvP match" restrictions):
+-- ProcDoc can't see them there, nor build anything, so the game's copies stay
+-- on as in a fight (a player: "Holy Strength procs don't show up in
+-- Battlegrounds"). `HIDDEN_FOR`: for that long first, so a moment's lock (a
+-- loading screen) changes nothing.
+Mirror.HIDDEN_FOR = 1
 function Mirror.Tick()
     if Remind.InCombat() or (InCombatLockdown and InCombatLockdown()) then return end
     local now = GetTime()
     if now - (Mirror.last or 0) < 0.3 then return end
     Mirror.last = now
+    if AurasRestricted() then
+        Mirror.hiddenSince = Mirror.hiddenSince or now
+        if not Mirror.hiddenOn and now - Mirror.hiddenSince >= Mirror.HIDDEN_FOR then
+            Mirror.hiddenOn = true
+            Trace("mirror: your buffs are hidden out of combat too (a battleground): the game draws them")
+            Mirror.Combat(true)
+        end
+        return
+    end
+    Mirror.hiddenSince = nil
+    local wasOn = Mirror.hiddenOn
+    for _, set in pairs(Mirror.sets) do
+        if set.on then wasOn = true end
+    end
+    if wasOn then
+        -- your buffs can be seen again (the match is over): ProcDoc's own alerts
+        -- take over, after a re-read of what's on you (as when a fight ends)
+        Mirror.hiddenOn = nil
+        CheckProcs()
+        Mirror.Combat(false)
+        Trace("mirror: your buffs can be seen again: ProcDoc's own alerts are back")
+    end
     if Mirror.dirty or next(Mirror.touch) then Mirror.Sync() end
     if Mirror.soundsPending or now - (Mirror.soundsAt or 0) >= 2 then
         Mirror.soundsAt = now
@@ -5764,7 +5861,7 @@ end
 function Mirror.Toggle()
     G.noMirror = (not G.noMirror) or nil
     Mirror.dirty = true
-    if Remind.InCombat() then Mirror.Combat(true) end
+    if Remind.InCombat() or Mirror.hiddenOn then Mirror.Combat(true) end
     Print(G.noMirror and "the game no longer draws your buff alerts in combat: ProcDoc shows what it can see itself there " ..
         "(through Blizzard's Cooldown Manager). |cff00ffff/procdoc mirror|r switches it back on."
         or "the game draws your buff alerts in combat again, with nothing to set up.")
@@ -7813,7 +7910,7 @@ local function BuildGeneralPage(parent)
         function(v) if G.maxScale < v then G.maxScale = v end end)
     GSlider("Largest size", "maxScale", 0.5, 2, 0.05, mult,
         function(v) if G.minScale > v then G.minScale = v end end)
-    GSlider("Pulse speed", "pulseSpeed", 0.1, 3, 0.1, function(v) return string.format("%.1f", v) end)
+    GSlider("Pulse speed", "pulseSpeed", 0, 3, 0.1, function(v) return v < 0.05 and "Off" or string.format("%.1f", v) end)
     st:Space(8)
     st:Add(CreateHeader(child, "When a proc starts and ends", COL), 18)
     st:Add(CreateCheck(child, "Pop in when a proc starts",
