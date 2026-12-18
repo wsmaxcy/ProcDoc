@@ -525,8 +525,9 @@ local PROC_DATA = {
             buffName         = "Maelstrom Weapon", -- stacks toward a faster, cheaper Lightning Bolt
             spellIDs         = { 408505 },
             baseDuration     = 30,
-            -- not in the Cooldown Manager: each stack takes 20% off Lightning
-            -- Bolt's mana cost and cast time, which stay readable in combat
+            -- its Cooldown Manager icon (from Forever 1.60.1.71427) hides the
+            -- count in combat, but each stack takes 20% off Lightning Bolt's
+            -- mana cost and cast time, which stay readable
             castSignal       = { spell = 403, perStack = 0.2, maxStacks = 5 },
             alertTexturePath = IMG .. "LightningWings.tga",  -- (stack count unknown)
             -- the art builds with the stacks: lightning stage 1-4, then the wings at 5
@@ -1198,17 +1199,7 @@ function Pips.Count(a)
     return src and src.charges, nil
 end
 
--- "Show the alert at (stacks)": with fewer, its alert stays hidden. Out of
--- combat the buff check leaves such a buff out (MakeAuraInfo); in a fight the
--- count comes from elsewhere (Maelstrom Weapon's from Lightning Bolt) and
--- wasn't checked, so it showed from the first stack. A count nobody can read
--- shows the alert, as before.
-function Remind.Below(a)
-    local need = PS(a.proc.key).minStacks or a.proc.minStacks
-    if not (need and need > 1) then return false end
-    local n = Pips.Count(a)
-    return (n ~= nil and n < need) and true or false
-end
+-- ("Show the alert at (stacks)": Remind.Below, with the spell signals in section 9)
 
 -- "One side per stack" (pairs): the second side shows only at 2+ stacks
 function Pips.SidesByStacks(proc)
@@ -1596,6 +1587,10 @@ LayoutAlert = function(a)
     local pipSize = Pips.Size(proc, scale)
     local fontKey = fontPath .. fontSize .. outline
     local count = both and 2 or 1
+    -- per-stack art (section 5) starts at the stacks it has: drawn first with its
+    -- own art, Maelstrom Weapon's first stack showed the 5-stack wings for a frame
+    local stackImgs, n = (not s.image) and proc.stackImages, a.live and Pips.Count(a)
+    local first = (stackImgs and n) and stackImgs[math.max(1, math.min(#stackImgs, n))] or img
 
     for i = 1, count do
         local p = a.pieces[i] or CreatePiece(a, i)
@@ -1606,13 +1601,13 @@ LayoutAlert = function(a)
         p.baseW, p.baseH = dw * pixelScale, dh * pixelScale
         p:SetSize(p.baseW, p.baseH)
         Pips.Unsplit(p)                           -- (a fade in progress starts over from the whole picture)
-        p.tex:SetTexture(img)
-        p.dim:SetTexture(img)
-        p.dim2:SetTexture(img)
+        p.tex:SetTexture(first)
+        p.dim:SetTexture(first)
+        p.dim2:SetTexture(first)
         p.uv = { ApplyTexCoord(p.tex, flip, isIcon, rot) }    -- (the corners the fade cuts the picture from)
-        p.flash:SetTexture(img)
+        p.flash:SetTexture(first)
         ApplyTexCoord(p.flash, flip, isIcon, rot)
-        a.baseImage, a.curImage = img, img        -- (per-stack art swaps from here; section 5)
+        a.baseImage, a.curImage = img, first      -- (per-stack art swaps from here; section 5)
         if p.fontKey ~= fontKey then
             p.timer:SetFont(fontPath, fontSize, outline)
             p.fontKey = fontKey
@@ -2486,9 +2481,9 @@ local function CurrentBuffOptions()
         out[#out + 1] = { value = id or name,
             label = name .. (id and ("  |cff777777" .. id .. "|r") or "") .. (note or "") }
     end
-    for i = 1, 40 do
+    for i = 1, 255 do                                  -- (past 40: CheckProcs)
         local exists, name, _, _, _, _, spellId = GetPlayerBuff(i)
-        if not exists and name ~= true then break end
+        if not exists and (name ~= true or i > 40) then break end
         if not exists or not Readable(name) then locked = locked + 1 end
         if exists and Readable(name) then Offer(name, Readable(spellId) and spellId or nil) end
     end
@@ -2596,6 +2591,7 @@ local function MakeAuraInfo(proc, count, duration, expirationTime, instanceID, n
             local byClass = ProcDocDB.stackMax[playerClass] or {}
             ProcDocDB.stackMax[playerClass] = byClass
             byClass[proc.key] = stacks
+            Mirror.touch[proc.key] = true            -- (the game's copy gets a dot for each)
         end
     end
     if Readable(duration) and Readable(expirationTime) and duration > 0 and expirationTime > now then
@@ -2744,10 +2740,13 @@ CheckProcs = function()
     local seenInstances = {}
     local hidden, readable = 0, 0
     local other = {}   -- readable buffs that matched no proc (trace only)
-    for i = 1, 40 do
+    -- Every buff, not the first 40: a raid's world buffs, consumables and class
+    -- buffs can pass that, and a proc landing after them went unseen. Past 40 a
+    -- refused one ends it, as the old limit did (in a fight each would be an error).
+    for i = 1, 255 do
         local exists, name, icon, count, duration, expirationTime, spellId, instanceID = GetPlayerBuff(i)
         if not exists then
-            if name ~= true then break end     -- end of the list
+            if name ~= true or i > 40 then break end     -- end of the list
             hidden = hidden + 1                -- this one is locked: keep looking
         elseif not Readable(name) and not Readable(spellId) then
             hidden = hidden + 1
@@ -2783,7 +2782,7 @@ CheckProcs = function()
     -- a fight ending doesn't make it look gone while it's still on you.
     for _, proc in ipairs(buffProcs) do
         if proc.selfDebuff and not found[proc.key] and IsProcEnabled(proc) then
-            for i = 1, 40 do
+            for i = 1, 255 do
                 local exists, name, icon, count, duration, expirationTime, spellId, instanceID = GetPlayerBuff(i, true)
                 if not exists then break end
                 if Readable(name) or Readable(spellId) then
@@ -3685,6 +3684,20 @@ actionFrame:SetScript("OnEvent", GuardedHandler(function(self, event, arg1, arg2
             Predict.Gain(castName)
             Remind.OnCast(castName)
             local proc = castName and actionByName[castName]
+            -- An "on cooldown" alert counts from a cast of the ability itself. A
+            -- spell of the same name with neither a cooldown nor a global
+            -- cooldown of its own is an effect of it, which the game reports as
+            -- your cast too (Feral Charge's root lands a moment after the charge,
+            -- as another "Feral Charge"), and it started the count over. Another
+            -- rank, or a form's version on the global cooldown, still counts.
+            if proc and proc.cdOnly and proc.spellID and arg3 ~= proc.spellID then
+                local cd, gcd = SafeCall(_G.GetSpellBaseCooldown, arg3)
+                cd, gcd = Clean(cd), Clean(gcd)
+                if cd == 0 and gcd == 0 then
+                    Trace("%s: spell %d has its name but no cooldown of its own: not its cast", proc.key, arg3)
+                    proc = nil
+                end
+            end
             if proc then
                 local st = actionState[proc.key] or {}
                 actionState[proc.key] = st
@@ -4248,7 +4261,10 @@ function CDM.Poll()
             local charges = (aura and aura.charges)
                 or (proc.gainAt and now - proc.gainAt < 3 and proc.gainN)
                 or proc.chargesSeen or proc.charges
-            info = { exp = exp, dur = dur, charges = charges }
+            -- and its count when the icon shows one (lit first and counted a
+            -- moment later, an alert set to show at more stacks popped up and
+            -- shrank away at the first: Maelstrom Weapon, Forever 1.60.1.71427)
+            info = { exp = exp, dur = dur, charges = charges, stacks = stacks[key] }
             CDM.live[key] = info
             SetLive(proc, "cdm", info)
             Trace("%s is up in the Cooldown Manager (%s)", key, how[key])
@@ -4948,7 +4964,8 @@ function CDM.Report()
     end
 end
 
--- Procs the Cooldown Manager doesn't offer (Maelstrom Weapon), read in combat
+-- Procs whose stacks the game hides in combat (Maelstrom Weapon: its Cooldown
+-- Manager icon, from Forever 1.60.1.71427, hides the count from 2), read there
 -- from the spell they change (`castSignal` = { spell, perStack, maxStacks }):
 -- each stack takes `perStack` off its mana cost, and Forever leaves a spell's
 -- cost and cast time readable in combat. The count is how far the cost is
@@ -4967,6 +4984,43 @@ function Signal.Usable(proc)
     if not sig.verify then return true end
     local seen = ProcDocDB.signalOK[playerClass]
     return (seen and seen[proc.key]) and true or false
+end
+
+-- "Show the alert at (stacks)": with fewer, its alert stays hidden. Out of
+-- combat the buff check leaves such a buff out (MakeAuraInfo); in a fight the
+-- count comes from elsewhere (Maelstrom Weapon's from Lightning Bolt) and
+-- wasn't checked, so it showed from the first stack. A count nobody can read
+-- shows the alert, as before, but not one whose stacks its spell gives: that
+-- waits for its count. (Since Forever 1.60.1.71427 Maelstrom Weapon has a
+-- Cooldown Manager icon, which lights it in a fight with its count hidden from
+-- 2 stacks: with 3 left from the last pull, its alert showed the 5-stack wings
+-- until Lightning Bolt was read.)
+function Remind.Below(a)
+    local need = PS(a.proc.key).minStacks or a.proc.minStacks
+    if not (need and need > 1) then return false end
+    local n = Pips.Count(a)
+    if n == nil then return Signal.Usable(a.proc) end
+    return n < need
+end
+
+-- How many stacks of it you have while your buffs can be read: its alert's
+-- count, else the buff's own (one below "Show the alert at" has no alert to
+-- count). nil: can't tell. (Taken from the alert alone, 3 stacks left from a
+-- fight counted as none, so Lightning Bolt's cost and cast time with them were
+-- taken for its own, and the next fight read a stack or two short.)
+function Signal.Held(proc)
+    local a = alerts[proc.key]
+    local aura = a and a.sources.aura
+    if aura then return aura.stacks or 1 end
+    for _, id in ipairs(proc.spellIDs or {}) do
+        local ok, buff = LookupPlayerAuraBySpellID(id)
+        if not ok then return nil end
+        if buff then
+            local n = Clean(buff.applications)
+            return (type(n) == "number" and n > 1) and n or 1
+        end
+    end
+    return 0
 end
 
 function Signal.ManaCost(id)
@@ -4995,9 +5049,8 @@ function Signal.Read(proc, sig)
     if not CDM.Hidden() then
         -- buffs readable: the stacks are known, so the spell's own cost is too
         -- (not from a free cast: Clearcasting would make its cost look like 0)
-        local a = alerts[proc.key]
-        local aura = a and a.sources.aura
-        local n = aura and (aura.stacks or 1) or 0
+        local n = Signal.Held(proc)
+        if n == nil then return nil end
         if n < sig.maxStacks and cost > 0 then
             b.cost, b.sure = cost / (1 - sig.perStack * n), true
             if n == 0 then b.ct = ct end
@@ -5292,10 +5345,20 @@ end
 --     them up again, so its own alert stayed on one side.
 --   * `gameStacks` with its stack dots on (Heating Up): its stacks come from
 --     crits, which ProcDoc can't see in a fight, so its dots were wrong.
+--   * a buff you added (from the Cooldown Manager's list, or your own) that
+--     has been seen with more than one stack, with its dots on, when nothing
+--     ProcDoc reads in a fight counts them (Mirror.Uncounted). Vengeance: its
+--     stacks come from crits too, and its dots stayed as they were until the
+--     fight ended.
 function Mirror.OnlyGameKnows(proc)
-    if proc.gameStacks and Pips.Enabled(proc) then return true end
+    if (proc.gameStacks or Mirror.Uncounted(proc)) and Pips.Enabled(proc) then return true end
     local _, _, both = ProcPlacement(proc)
     return (both and Pips.SidesByStacks(proc)) and true or false
+end
+function Mirror.Uncounted(proc)
+    -- (the built-ins are each set up: charges ProcDoc counts, signals, gameStacks)
+    if not (proc.cdm or proc.custom or proc.auto) then return false end
+    return (proc.maxSeen or 0) > 1
 end
 
 -- Is there a working copy of it (so it's seen mid-fight with nothing to set up)?
@@ -5906,8 +5969,11 @@ cdmFrame:SetScript("OnUpdate", GuardedHandler(function(self, dt)
     CDM.elapsed = CDM.elapsed + dt
     if CDM.elapsed < 0.1 or not initialized then return end
     CDM.elapsed = 0
-    CDM.Poll()
+    -- (the spell signals first: a Cooldown Manager icon that lights the alert
+    -- finds its count there, not a moment later. Maelstrom Weapon's first stack
+    -- in a fight showed the 5-stack wings for a frame)
     Signal.Poll()
+    CDM.Poll()
     Mirror.Tick()
 end))
 end
@@ -9011,9 +9077,9 @@ end
 local function PrintBuffs()
     Print("current buffs (name - spell ID - stacks):")
     local locked = 0
-    for i = 1, 40 do
+    for i = 1, 255 do                                  -- (past 40: CheckProcs)
         local exists, name, _, count, _, _, spellId = GetPlayerBuff(i)
-        if not exists and name ~= true then break end
+        if not exists and (name ~= true or i > 40) then break end
         if not exists then
             locked = locked + 1
         else
